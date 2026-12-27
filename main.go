@@ -239,28 +239,42 @@ func UploadHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(hostedurl))
 }
 
+func cullOnce(db *bolt.DB, shred func(string) error) {
+	var firstDue []byte
+	scan := func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("expiry"))
+		c := b.Cursor()
+		for k, v := c.Seek(firstDue); k != nil; k, v = c.Next() {
+			eol, err := strconv.ParseInt(string(v), 10, 64)
+			if err != nil {
+				log.Error().Err(err).Bytes("k", k).Bytes("v", v).Msg("expiration time could not be parsed")
+				continue
+			}
+			if !time.Now().After(time.Unix(eol, 0)) {
+				continue
+			}
+			if !tx.Writable() {
+				firstDue = bytes.Clone(k)
+				return nil
+			}
+			if err := shred(conf.FileFolder + "/" + string(k)); err != nil {
+				log.Error().Err(err).Msg("shredding failed")
+			} else {
+				log.Info().Str("name", string(k)).Msg("shredded file")
+			}
+			c.Delete()
+		}
+		return nil
+	}
+	// Resume at the first due key in a fresh write transaction and recheck its expiry.
+	if db.View(scan) == nil && firstDue != nil {
+		db.Update(scan)
+	}
+}
+
 func Cull() {
 	for {
-		db.Update(func(tx *bolt.Tx) error {
-			b := tx.Bucket([]byte("expiry"))
-			c := b.Cursor()
-			for k, v := c.First(); k != nil; k, v = c.Next() {
-				eol, err := strconv.ParseInt(string(v), 10, 64)
-				if err != nil {
-					log.Error().Err(err).Bytes("k", k).Bytes("v", v).Msg("expiration time could not be parsed")
-					continue
-				}
-				if time.Now().After(time.Unix(eol, 0)) {
-					if err := Shred(conf.FileFolder + "/" + string(k)); err != nil {
-						log.Error().Err(err).Msg("shredding failed")
-					} else {
-						log.Info().Str("name", string(k)).Msg("shredded file")
-					}
-					c.Delete()
-				}
-			}
-			return nil
-		})
+		cullOnce(db, Shred)
 		time.Sleep(5 * time.Second)
 	}
 }
